@@ -56,9 +56,10 @@ def bg(cmd):
 def json2csv(j: list, w: csv.writer):
     if len(j) == 0:
         return
-    w.writerow(j[0].keys())
+    cols = list(dict.fromkeys(k for r in j for k in r))
+    w.writerow(cols)
     for r in j:
-        w.writerow(r.values())
+        w.writerow([r.get(k, '') for k in cols])
 
 def capture(capturename: str):
     if geteuid() != 0:
@@ -134,10 +135,12 @@ def plot(samples: list, capturename: str, args, units: dict = None):
         row[f'Send ({args.net_unit})'] = scale(istat['network_speedUpload'], units['net'])
         row.update([(f'{x} ({args.mem_unit})', scale(istat[f'summary_memory{x}'], units['mem'])) for x in ('Free', 'Inactive', 'Used', 'Wired', 'Other')])
         pm = sample['powermetrics']
-        row.update([(k.replace('_power', f' ({args.power_unit})'), scale(v, units['power'])) for k, v in pm['processor'].items() if '_power' in k])
-        row.update([(f'{c["name"]} ({args.power_unit})', scale(c['power'], units['power'])) for c in pm['processor']['clusters']])
-        row.update([(f'{c["name"]} ({args.freq_unit})', scale(c['freq_hz'], units['freq'])) for c in pm['processor']['clusters']])
-        row.update([(f'CPU {c["cpu"]} ({args.freq_unit})', scale(c['freq_hz'], units['freq'])) for c in chain(*[c['cpus'] for c in pm['processor']['clusters']])])
+        proc = pm.get('processor') or {}
+        clusters = proc.get('clusters') or []
+        row.update([(f'{k.removesuffix("_power")} ({args.power_unit})', scale(v, units['power'])) for k, v in proc.items() if k.endswith('_power') and v is not None])
+        row.update([(f'{c["name"]} ({args.power_unit})', scale(c['power'], units['power'])) for c in clusters if 'name' in c and c.get('power') is not None])
+        row.update([(f'{c["name"]} ({args.freq_unit})', scale(c['freq_hz'], units['freq'])) for c in clusters if 'name' in c and c.get('freq_hz') is not None])
+        row.update([(f'CPU {c["cpu"]} ({args.freq_unit})', scale(c['freq_hz'], units['freq'])) for c in chain(*(c.get('cpus') or () for c in clusters)) if 'cpu' in c and c.get('freq_hz') is not None])
         j.append(row)
     with open(capturename + '.csv', 'w', encoding='utf-8') as f:
         json2csv(j, csv.writer(f))
