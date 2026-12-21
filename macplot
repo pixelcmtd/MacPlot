@@ -6,9 +6,9 @@ import plistlib as plist
 from collections import OrderedDict
 from datetime import datetime, timedelta
 from subprocess import PIPE, Popen, run
-from sys import argv
+from sys import argv, exit
 from time import localtime, sleep, strftime
-from os import nice
+from os import geteuid, nice
 from itertools import chain
 from xml.parsers.expat import ExpatError
 
@@ -28,6 +28,8 @@ def json2csv(j: list, w: csv.writer):
         w.writerow(r.values())
 
 def capture(capturename: str):
+    if geteuid() != 0:
+        exit('Capturing requires root privileges. Run with sudo.')
     log('niceness: ' + str(nice(-20)))
     run('renice -n -20 -p `pgrep "iStatistica Pro"` `pgrep "iStatistica Sensors"`', shell=True)
     log('also reniced istat')

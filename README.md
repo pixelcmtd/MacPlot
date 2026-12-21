@@ -1,7 +1,7 @@
 # MacPlot
 
-A tool for logging CPU & GPU frequencies, temperatures
-and fan speeds as well as plotting them.
+A tool for logging CPU & GPU frequencies, temperatures and fan speeds as well as
+plotting them.
 
 Currently only M1 Macs are supported, but if you want support for other devices,
 feel free to open PRs.
@@ -14,4 +14,4 @@ information, so you will need it: https://www.imagetasks.com/istatistica/pro/
 
 Make sure you have the PIP3 package `requests` and the Numbers app installed.
 
-Just clone and cd, then run `./macplot` and press ctrl-c when you're done.
+Just clone and cd, then run `sudo ./macplot` and press ctrl-c when you're done.
