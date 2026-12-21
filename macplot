@@ -1,18 +1,51 @@
 #!/usr/bin/env python3
 
+import argparse
 import csv
 import json
 import plistlib as plist
 from collections import OrderedDict
 from datetime import datetime, timedelta
 from subprocess import PIPE, Popen, run
-from sys import argv, exit
-from time import localtime, sleep, strftime
+from sys import exit
+from time import gmtime, sleep, strftime
 from os import geteuid, nice
 from itertools import chain
 from xml.parsers.expat import ExpatError
 
-import requests
+PREFIXES = {
+    '': 1, 'u': 1e-6, 'µ': 1e-6, 'm': 1e-3, 'k': 1e3, 'K': 1e3, 'M': 1e6, 'G': 1e9, 'T': 1e12,
+    'Ki': 1024, 'Mi': 1024**2, 'Gi': 1024**3, 'Ti': 1024**4,
+}
+TEMP_LABEL = {'C': '℃', '℃': '℃', 'F': '℉', '℉': '℉', 'K': 'K'}
+
+def unit_scale(unit: str, base: str) -> float:
+    if base == 'B/s' and unit.endswith(('b/s', 'bps')):
+        prefix, div = unit[:-3], 8
+    elif unit.endswith(base):
+        prefix, div = unit[:-len(base)], 1
+    else:
+        raise ValueError(f'invalid unit {unit!r}')
+    if prefix not in PREFIXES or (base != 'W' and prefix in ('u', 'µ', 'm')) or (base in ('Hz', 'W') and prefix.endswith('i')):
+        raise ValueError(f'invalid unit {unit!r}')
+    return PREFIXES[prefix] / div
+
+def time_fmt(fmt: str, duration: float) -> str:
+    if fmt in ('auto', 's', 'sec', 'seconds'):
+        return '%S' if duration < 60 else '%M:%S' if duration < 3600 else '%H:%M:%S'
+    if fmt in ('m', 'min', 'minutes'):
+        return '%M' if duration < 3600 else '%H:%M'
+    if fmt in ('h', 'hour', 'hours'):
+        return '%H'
+    return fmt
+
+def conv_temp(v, unit: str):
+    if unit == '℃' or v == '' or v is None:
+        return v
+    return round(float(v) * 9 / 5 + 32 if unit == '℉' else float(v) + 273.15, 2)
+
+def scale(v, factor: float):
+    return v if factor == 1 else round(v / factor, 3)
 
 def log(msg):
     print(f'[{datetime.now()}] {str(msg)}')
@@ -30,6 +63,7 @@ def json2csv(j: list, w: csv.writer):
 def capture(capturename: str):
     if geteuid() != 0:
         exit('Capturing requires root privileges. Run with sudo.')
+    import requests
     log('niceness: ' + str(nice(-20)))
     run('renice -n -20 -p `pgrep "iStatistica Pro"` `pgrep "iStatistica Sensors"`', shell=True)
     log('also reniced istat')
@@ -67,44 +101,72 @@ def capture(capturename: str):
             json.dump(samples, f)
     return samples
 
-def plot(samples: list, capturename: str):
+def resolve_units(args):
+    if args.time_format not in ('auto', 's', 'sec', 'seconds', 'm', 'min', 'minutes', 'h', 'hour', 'hours') and '%' not in args.time_format:
+        raise ValueError(f'invalid time format {args.time_format!r}')
+    if args.temp_unit.upper() not in TEMP_LABEL:
+        raise ValueError(f'invalid temp unit {args.temp_unit!r}')
+    return {
+        'temp': TEMP_LABEL[args.temp_unit.upper()],
+        'disk': unit_scale(args.disk_unit, 'B/s'),
+        'net': unit_scale(args.net_unit, 'B/s'),
+        'mem': unit_scale(args.mem_unit, 'B'),
+        'power': unit_scale(args.power_unit, 'W') / 1e-3,
+        'freq': unit_scale(args.freq_unit, 'Hz'),
+    }
+
+def plot(samples: list, capturename: str, args, units: dict = None):
+    units = units or resolve_units(args)
     j = []
-    fmt = '%S' if (l := samples[-1:][0]['timestamp']) < 60 else '%M:%S' if l < 3600 else '%H:%M:%S'
+    fmt = time_fmt(args.time_format, samples[-1]['timestamp'])
+    tu = units['temp']
     for sample in samples:
         row = OrderedDict()
         istat = sample['istatistica']
-        row['Time'] = strftime(fmt, localtime(sample['timestamp']))
+        row['Time'] = strftime(fmt, gmtime(sample['timestamp']))
         row['CPU (%)'] = int(istat['summary_cpuLoad'] * 100)
-        row.update([(f'{k} (rpm)', v) for k,v in istat['fans'].items()])
-        row.update([(f'{k} (℃)', v) for k,v in istat['sensors'].items()])
+        row.update([(f'{k} (rpm)', v) for k, v in istat['fans'].items()])
+        row.update([(f'{k} ({tu})', conv_temp(v, tu)) for k, v in istat['sensors'].items()])
         row['Battery (%)'] = istat['battery_charge']
-        row['Read (MB/s)'] = int(istat['diskIO_speedRead'] / 1000000)
-        row['Write (MB/s)'] = int(istat['diskIO_speedWrite'] / 1000000)
-        row['Recv (KB/s)'] = int(istat['network_speedDownload'] / 1000)
-        row['Send (KB/s)'] = int(istat['network_speedUpload'] / 1000)
-        row.update([(f'{x} (MB)', int(istat[f'summary_memory{x}'] / 1000000)) for x in ('Free', 'Inactive', 'Used', 'Wired', 'Other')])
+        row[f'Read ({args.disk_unit})'] = scale(istat['diskIO_speedRead'], units['disk'])
+        row[f'Write ({args.disk_unit})'] = scale(istat['diskIO_speedWrite'], units['disk'])
+        row[f'Recv ({args.net_unit})'] = scale(istat['network_speedDownload'], units['net'])
+        row[f'Send ({args.net_unit})'] = scale(istat['network_speedUpload'], units['net'])
+        row.update([(f'{x} ({args.mem_unit})', scale(istat[f'summary_memory{x}'], units['mem'])) for x in ('Free', 'Inactive', 'Used', 'Wired', 'Other')])
         pm = sample['powermetrics']
-        row.update([(k.replace('_power', ' (mW)'), v) for k,v in pm['processor'].items() if '_power' in k])
-        row.update([(f'{c["name"]} (mW)', c['power']) for c in pm['processor']['clusters']])
-        row.update([(f'{c["name"]} (Hz)', c['freq_hz']) for c in pm['processor']['clusters']])
-        row.update([(f'CPU {c["cpu"]} (Hz)', c['freq_hz']) for c in chain(*[c['cpus'] for c in pm['processor']['clusters']])])
+        row.update([(k.replace('_power', f' ({args.power_unit})'), scale(v, units['power'])) for k, v in pm['processor'].items() if '_power' in k])
+        row.update([(f'{c["name"]} ({args.power_unit})', scale(c['power'], units['power'])) for c in pm['processor']['clusters']])
+        row.update([(f'{c["name"]} ({args.freq_unit})', scale(c['freq_hz'], units['freq'])) for c in pm['processor']['clusters']])
+        row.update([(f'CPU {c["cpu"]} ({args.freq_unit})', scale(c['freq_hz'], units['freq'])) for c in chain(*[c['cpus'] for c in pm['processor']['clusters']])])
         j.append(row)
     with open(capturename + '.csv', 'w', encoding='utf-8') as f:
         json2csv(j, csv.writer(f))
     run(f'open \'{capturename}.csv\'', check=True, shell=True)
 
 if __name__ == '__main__':
-    if len(argv) == 1:
+    p = argparse.ArgumentParser(description='MacPlot by pixel <pixel@chrissx.de>')
+    p.add_argument('cmd', nargs='?', help='c[apture] or p[lot] (omit to capture and plot)')
+    p.add_argument('cap', nargs='?', help='capture name for p[lot]')
+    p.add_argument('-t', '--time-format', default='auto', help='auto, s, m, h, or strftime format like "%%H:%%M" (default: auto)')
+    p.add_argument('--temp-unit', default='℃', help='C/℃, F/℉, K (default: ℃)')
+    p.add_argument('--disk-unit', default='MB/s', help='e.g. KB/s, MB/s, GB/s, MiB/s (default: MB/s)')
+    p.add_argument('--net-unit', default='KB/s', help='e.g. KB/s, MB/s, Kbps, Mbps (default: KB/s)')
+    p.add_argument('--mem-unit', default='MB', help='e.g. MB, GB, MiB, GiB (default: MB)')
+    p.add_argument('--power-unit', default='mW', help='uW/µW, mW, W, kW (default: mW)')
+    p.add_argument('--freq-unit', default='Hz', help='Hz, kHz, MHz, GHz (default: Hz)')
+    args = p.parse_intermixed_args()
+    try:
+        units = resolve_units(args)
+    except ValueError as e:
+        p.error(str(e))
+    if args.cmd is None:
         cap = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
-        plot(capture(cap), cap)
-    elif argv[1][0] == 'c':
+        plot(capture(cap), cap, args, units)
+    elif args.cmd[0] == 'c':
         capture(datetime.now().strftime('%Y-%m-%d_%H-%M-%S'))
-    elif argv[1][0] == 'p':
-        with open(argv[2] + '.json', 'r', encoding='utf-8') as f:
-            plot(json.load(f), argv[2])
+    elif args.cmd[0] == 'p' and args.cap:
+        cap = args.cap[:-5] if args.cap.endswith('.json') else args.cap
+        with open(cap + '.json', 'r', encoding='utf-8') as f:
+            plot(json.load(f), cap, args, units)
     else:
-        print('MacPlot by pixel <pixel@chrissx.de>')
-        print('Usage:')
-        print(f'  {argv[0]}: capture and plot in one command')
-        print(f'  {argv[0]} c[apture]: capture data')
-        print(f'  {argv[0]} p[lot] [cap]: prepare the data and open numbers for plotting')
+        p.print_help()
