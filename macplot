@@ -5,10 +5,10 @@ import csv
 import json
 import plistlib as plist
 from collections import OrderedDict
-from datetime import datetime, timedelta
-from subprocess import PIPE, Popen, run
+from datetime import datetime
+from subprocess import PIPE, Popen, TimeoutExpired, run
 from sys import exit
-from time import gmtime, sleep, strftime
+from time import gmtime, monotonic, strftime
 from os import geteuid, nice
 from itertools import chain
 from xml.parsers.expat import ExpatError
@@ -50,8 +50,30 @@ def scale(v, factor: float):
 def log(msg):
     print(f'[{datetime.now()}] {str(msg)}')
 
-def bg(cmd):
-    return Popen(cmd, shell=True, stdout=PIPE, stderr=PIPE)
+PLIST_END = b'</plist>'
+
+def iter_plists(stream):
+    buf = bytearray()
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            return
+        buf.extend(chunk)
+        while True:
+            nul = buf.find(b'\0')
+            end = buf.find(PLIST_END)
+            if nul == -1 and end == -1:
+                break
+            if nul != -1 and (end == -1 or nul < end):
+                raw = bytes(buf[:nul])
+                del buf[:nul + 1]
+            else:
+                cut = end + len(PLIST_END)
+                raw = bytes(buf[:cut])
+                del buf[:cut]
+            raw = raw.strip(b'\0 \t\r\n')
+            if raw:
+                yield raw
 
 def json2csv(j: list, w: csv.writer):
     if len(j) == 0:
@@ -69,34 +91,39 @@ def capture(capturename: str):
     log('also reniced istat')
     filename = capturename + '.json'
     samples = []
-    starttime = datetime.now()
+    pm = Popen(['powermetrics', '-i', '1000', '-f', 'plist', '-b', '0'], stdout=PIPE, stderr=PIPE, bufsize=0)
+    starttime = monotonic()
     try:
-        while True:
-            pm = bg('powermetrics -i 1000 -n 1 -f plist')
-            sleep(0.5)
-            log('getting istat')
-            istat = requests.get('http://localhost:4027/api/')
-            log('got istat, waiting for pm')
-            output, stderr = pm.communicate()
-            if pm.returncode:
-                log(f'powermetrics failed: {stderr.decode(errors="replace").strip()}')
-                continue
-            timestamp = datetime.now() - starttime
+        for output in iter_plists(pm.stdout):
+            timestamp = monotonic() - starttime
             try:
-                pm = plist.loads(output.strip(b'\0'))
+                data = plist.loads(output)
             except (ExpatError, plist.InvalidFileException) as e:
                 with open(f'{capturename}-invalid-{datetime.now():%H-%M-%S-%f}.plist', 'wb') as f:
                     f.write(output)
                 log(f'invalid powermetrics plist: {e}; saved to {f.name}, skipping sample')
                 continue
-            pm['timestamp'] = pm['timestamp'].isoformat()
-            samples.append({'timestamp': timestamp / timedelta(seconds=1),
+            log('getting istat')
+            istat = requests.get('http://localhost:4027/api/')
+            data['timestamp'] = data['timestamp'].isoformat()
+            samples.append({'timestamp': timestamp,
                             'istatistica': json.loads(istat.text),
-                            'powermetrics': pm})
+                            'powermetrics': data})
             log('done the sample')
+        if pm.wait():
+            log(f'powermetrics failed: {pm.stderr.read().decode(errors="replace").strip()}')
     except KeyboardInterrupt:
         pass
     finally:
+        if pm.poll() is None:
+            pm.terminate()
+            try:
+                pm.wait(timeout=5)
+            except TimeoutExpired:
+                pm.kill()
+                pm.wait()
+        pm.stdout.close()
+        pm.stderr.close()
         with open(filename, 'w', encoding='utf-8') as f:
             json.dump(samples, f)
     return samples
